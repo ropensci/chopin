@@ -23,7 +23,6 @@
 #' library(collapse)
 #' library(dplyr)
 #' library(future)
-#' library(future.mirai)
 #' library(future.apply)
 #' lastpar <- par(mfrow = c(1, 1))
 #' options(sf_use_s2 = FALSE)
