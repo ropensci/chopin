@@ -43,9 +43,8 @@
 #' lastpar <- par(mfrow = c(1, 1))
 #' library(sf)
 #' library(future)
-#' library(future.mirai)
 #' options(sf_use_s2 = FALSE)
-#' plan(mirai_multisession, workers = 2)
+#' plan(future.mirai::mirai_multisession, workers = 2)
 #' ncpath <- system.file("shape/nc.shp", package = "sf")
 #' ncpoly <- sf::st_read(ncpath)
 #' ncpoly <- sf::st_transform(ncpoly, "EPSG:5070")
@@ -320,7 +319,6 @@ par_grid <-
 #' library(terra)
 #' library(sf)
 #' library(future)
-#' library(future.mirai)
 #' options(sf_use_s2 = FALSE)
 #' future::plan(future.mirai::mirai_multisession, workers = 2)
 #'
@@ -640,7 +638,6 @@ par_hierarchy <-
 #' library(terra)
 #' library(sf)
 #' library(future)
-#' library(future.mirai)
 #' options(sf_use_s2 = FALSE)
 #' future::plan(future.mirai::mirai_multisession, workers = 2)
 #'

@@ -27,7 +27,6 @@ library(sf)
 library(collapse)
 library(dplyr)
 library(future)
-library(future.mirai)
 library(future.apply)
 ```
 
@@ -265,7 +264,7 @@ aer_at_points <-
 
 ## Parallel processing
 # Initiate mirai damons
-plan(mirai_multisession, workers = 4L)
+plan(future.mirai::mirai_multisession, workers = 4L)
 grd <- chopin::par_pad_grid(
   bldg,
   mode = "grid",

@@ -191,7 +191,6 @@ library(sf)
 library(terra)
 #> terra 1.8.60
 library(future)
-library(future.mirai)
 library(mirai)
 library(h3r)
 #> Loading required package: h3lib
