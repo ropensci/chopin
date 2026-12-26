@@ -1,0 +1,588 @@
+---
+title: "Autoparallel spatial processing with DuckDB"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Autoparallel spatial processing with DuckDB}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(
+  eval = FALSE,
+  warning = FALSE,
+  message = FALSE
+)
+```
+
+## Objective
+
+The regular `chopin` workflow divides work into grids, hierarchical regions,
+or raster files and sends those units to `future` or `mirai` workers. The
+experimental functions in `tools/autoparallel_duckdb.R` preserve the same
+partitioning ideas but express the entire operation as one DuckDB SQL query.
+DuckDB then schedules eligible query operators through its internal thread
+pool.
+
+This vignette demonstrates the three strategies:
+
+- `grid`: create generic and padded grids in SQL;
+- `hierarchy`: group regions by complete identifiers or identifier prefixes;
+- `multirasters`: read several raster paths in one query plan.
+
+These functions are a development prototype, not exported package functions.
+The examples are not evaluated while the vignette is built because `tools/` is
+excluded from the package tarball and DuckDB is not a package dependency.
+
+## Requirements and current scope
+
+Run the examples from the root of a `chopin` repository checkout. Install the
+R packages `DBI`, `duckdb`, `sf`, and `terra`, then source the development
+script.
+
+```{r setup-duckdb}
+source("tools/autoparallel_duckdb.R")
+
+con <- duckdb_autoparallel_connect(
+  dbdir = ":memory:",
+  threads = 4L,
+  install_extensions = TRUE
+)
+
+on.exit(
+  DBI::dbDisconnect(con, shutdown = TRUE),
+  add = TRUE
+)
+```
+
+`install_extensions = TRUE` installs DuckDB's core `spatial` extension if it
+is not already available. Installation can require network access. Set it to
+`FALSE` on later runs when the extension is already installed.
+
+The prototype assumes that:
+
+- vector inputs are DuckDB tables with `GEOMETRY` columns;
+- inputs used together have the same projected coordinate reference system;
+- distances such as `padding` use that coordinate system's linear unit;
+- the final operation can be written as a SQL `SELECT` statement;
+- the caller handles any operation-specific duplicate removal.
+
+The prototype does not translate arbitrary R, `sf`, or `terra` function
+bodies. Instead, `fun_dist` selects a predefined SQL template. This resembles
+the `fun_dist` argument in `par_*()` while keeping SQL generation explicit and
+predictable.
+
+## Supported `fun_dist` templates
+
+`duckdb_autoparallel()` selects the strategy and resolves `fun_dist` to an
+internal SQL template:
+
+| Strategy | `fun_dist` | Result |
+|:---------|:-----------|:-------|
+| `grid`, `hierarchy` | `sf::st_intersects` | Distinct `y_id`/`x_id` pairs |
+| `grid`, `hierarchy` | `sf::st_area` | Area of each scoped `y` feature |
+| `grid`, `hierarchy` | `nrow` | Distinct `y` feature count by work unit |
+| `multirasters` | `mean` | Mean by raster and optional vector feature |
+| `multirasters` | `median` | Median by raster and optional vector feature |
+| `multirasters` | `sd` | Sample SD by raster and optional vector feature |
+| `multirasters` | `quantile` | Quantiles by raster and optional vector feature |
+| `multirasters` | `table` | Category proportions by raster and optional feature |
+
+The function object is passed directly, as with `fun_dist = mean`. Character
+names such as `fun_dist = "mean"` are also accepted. An unsupported function
+fails before the query is sent to DuckDB.
+
+Passing `execute = FALSE` returns the complete generated SQL instead of
+running it. This remains useful for inspecting the query with `EXPLAIN`.
+
+## README example data
+
+The examples below use the same North Carolina data as `README.md`:
+
+- 10,000 random points sampled from the North Carolina county polygons;
+- county and census-tract layers from `nc_hierarchy.gpkg`;
+- the `nc_srtm15_otm.tif` elevation raster in EPSG:5070.
+
+Download the two repository test files and generate the points with the same
+seed and projected CRS used in the README.
+
+```{r prepare-readme-data}
+temp_dir <- tempdir(check = TRUE)
+
+hierarchy_path <- file.path(temp_dir, "nc_hierarchy.gpkg")
+hierarchy_url <- paste0(
+  "https://raw.githubusercontent.com/",
+  "ropensci/chopin/refs/heads/main/",
+  "tests/testdata/nc_hierarchy.gpkg"
+)
+
+srtm_path <- file.path(temp_dir, "nc_srtm15_otm.tif")
+srtm_url <- paste0(
+  "https://raw.githubusercontent.com/",
+  "ropensci/chopin/refs/heads/main/",
+  "tests/testdata/nc_srtm15_otm.tif"
+)
+
+download.file(hierarchy_url, hierarchy_path, mode = "wb")
+download.file(srtm_url, srtm_path, mode = "wb")
+
+ncpoly <- system.file("shape/nc.shp", package = "sf")
+ncsf <- sf::read_sf(ncpoly)
+ncsf <- sf::st_transform(ncsf, "EPSG:5070")
+
+set.seed(2024, kind = "L'Ecuyer-CMRG")
+ncpoints <- sf::st_sample(ncsf, 1e4)
+ncpoints <- sf::st_as_sf(ncpoints)
+ncpoints$pid <- sprintf("PID-%05d", seq_len(nrow(ncpoints)))
+
+ncpoints_path <- file.path(temp_dir, "ncpoints.gpkg")
+sf::st_write(ncpoints, ncpoints_path, quiet = TRUE, delete_dsn = TRUE)
+```
+
+Load the vector layers into DuckDB once. `ST_Read()` names the geometry column
+`geom` for these files. Materializing the tables avoids repeatedly scanning
+the GeoPackage through GDAL.
+
+```{r load-readme-vectors}
+sql_string <- function(value) {
+  as.character(DBI::dbQuoteString(con, value))
+}
+
+DBI::dbExecute(
+  con,
+  sprintf(
+    "CREATE TABLE ncpoints AS SELECT * FROM ST_Read(%s)",
+    sql_string(ncpoints_path)
+  )
+)
+
+DBI::dbExecute(
+  con,
+  sprintf(
+    paste(
+      "CREATE TABLE nc_county AS",
+      "SELECT * FROM ST_Read(%s, layer := 'county')"
+    ),
+    sql_string(hierarchy_path)
+  )
+)
+
+DBI::dbExecute(
+  con,
+  sprintf(
+    paste(
+      "CREATE TABLE nc_tracts AS",
+      "SELECT * FROM ST_Read(%s, layer := 'tracts')"
+    ),
+    sql_string(hierarchy_path)
+  )
+)
+```
+
+## Grid strategy
+
+Use grid mode when there is no useful grouping field and the spatial extent
+can be divided into regular cells. As in the README, this example uses a
+two-by-two grid and 10-kilometer padding around the 10,000 sample points. The
+SQL template returns census-tract and point pairs intersecting a 10-kilometer
+buffer around each point. The pairs are then counted by point in R.
+
+```{r grid-query}
+grid_result <- duckdb_autoparallel(
+  con = con,
+  strategy = "grid",
+  x_table = "nc_tracts",
+  y_table = "ncpoints",
+  id = "pid",
+  x_id = "GEOID",
+  x_geom = "geom",
+  y_geom = "geom",
+  extent_table = "ncpoints",
+  nx = 2L,
+  ny = 2L,
+  padding = 1e4,
+  pad_y = FALSE,
+  radius = 1e4,
+  fun_dist = sf::st_intersects
+)
+
+head(grid_result)
+
+tract_counts <- aggregate(
+  x_id ~ y_id,
+  grid_result,
+  function(value) length(unique(value))
+)
+names(tract_counts)[[2L]] <- "n_tracts"
+head(tract_counts)
+```
+
+With `pad_y = FALSE`, `y` is assigned using the original cells and `x` is
+assigned using padded cells. This is appropriate when results are calculated
+for `y` and nearby `x` features must remain visible across a grid boundary.
+Set `pad_y = TRUE` to reverse those roles.
+
+The generated grid and intersection SQL can be inspected without execution:
+
+```{r inspect-grid-sql}
+grid_sql <- duckdb_autoparallel(
+  con = con,
+  strategy = "grid",
+  x_table = "nc_tracts",
+  y_table = "ncpoints",
+  id = "pid",
+  x_id = "GEOID",
+  nx = 2L,
+  ny = 2L,
+  padding = 1e4,
+  radius = 1e4,
+  fun_dist = sf::st_intersects,
+  execute = FALSE
+)
+
+cat(grid_sql)
+```
+
+Features that touch a cell boundary can be assigned to more than one work
+unit because assignment uses `ST_Intersects()`. Aggregate by a stable feature
+identifier, or otherwise remove duplicates according to the operation's
+meaning. Padding should be at least as large as the largest search distance or
+buffer used by the final calculation.
+
+## Hierarchy strategy
+
+Use hierarchy mode when an existing identifier defines independent regions,
+such as states, counties, watersheds, or tiles. DuckDB performs grouping,
+geometry union, spatial filtering, and the final aggregation inside one query.
+
+The README's county `GEOID` values contain five characters, and each tract
+`GEOID` starts with its county `GEOID`. `y_id = "GEOID"` therefore lets the
+unpadded tract input use an identifier-prefix join. No `length_left` value is
+needed because the county layer already represents the processing level.
+
+```{r hierarchy-query}
+hierarchy_result <- duckdb_autoparallel(
+  con = con,
+  strategy = "hierarchy",
+  regions_table = "nc_county",
+  regions_id = "GEOID",
+  regions_geom = "geom",
+  x_table = "nc_county",
+  y_table = "nc_tracts",
+  id = "GEOID",
+  x_geom = "geom",
+  y_geom = "geom",
+  y_id = "GEOID",
+  padding = 0,
+  pad_y = FALSE,
+  fun_dist = nrow
+)
+
+hierarchy_result
+```
+
+Use `length_left` when the region table itself contains lower-level IDs that
+must be reduced to a common prefix. If the unpadded input does not contain a
+matching identifier, omit `x_id` or `y_id`; the function will use
+`ST_Intersects()` with the original region geometry instead.
+
+Hierarchy mode avoids inventing a regular grid, but very unequal regions can
+still produce an uneven workload. DuckDB controls execution parallelism, so
+the R code should not start `future` or `mirai` workers around this call.
+
+## Multiple-raster strategy
+
+Multiraster mode requires DuckDB's community `raster` extension in addition to
+the core `spatial` extension. Create the connection with both extensions:
+
+```{r setup-raster}
+raster_con <- duckdb_autoparallel_connect(
+  dbdir = ":memory:",
+  threads = 4L,
+  install_extensions = TRUE,
+  load_raster = TRUE
+)
+
+on.exit(
+  DBI::dbDisconnect(raster_con, shutdown = TRUE),
+  add = TRUE
+)
+```
+
+Each file is read by `RT_Read()`, which returns raster tiles and band data.
+`base_raster` is added to every tile so results remain traceable to the input
+file. Following the README, make five files from the same SRTM elevation
+raster before running the example.
+
+```{r prepare-readme-rasters}
+testfiles <- file.path(temp_dir, sprintf("test%d.tif", seq_len(5L)))
+copied <- file.copy(srtm_path, testfiles, overwrite = TRUE)
+stopifnot(all(copied))
+```
+
+```{r multiraster-query}
+raster_result <- duckdb_autoparallel(
+  con = raster_con,
+  strategy = "multirasters",
+  filenames = testfiles,
+  fun_dist = mean,
+  band = "databand_1",
+  value_type = "Float"
+)
+
+raster_result
+```
+
+### Additional numeric summaries
+
+The `median`, `sd`, and `quantile` templates use the same band expansion as
+`mean`. `sd` returns the sample standard deviation, matching R's `sd()`.
+
+```{r additional-raster-summaries}
+median_result <- duckdb_autoparallel(
+  con = raster_con,
+  strategy = "multirasters",
+  filenames = testfiles,
+  fun_dist = median,
+  value_type = "Float"
+)
+
+sd_result <- duckdb_autoparallel(
+  con = raster_con,
+  strategy = "multirasters",
+  filenames = testfiles,
+  fun_dist = sd,
+  value_type = "Float"
+)
+
+quantile_result <- duckdb_autoparallel(
+  con = raster_con,
+  strategy = "multirasters",
+  filenames = testfiles,
+  fun_dist = quantile,
+  value_type = "Float",
+  probs = c(0.05, 0.25, 0.5, 0.75, 0.95)
+)
+
+median_result
+sd_result
+quantile_result
+```
+
+`probs` must contain values from zero to one. The quantile result has one row
+per raster and requested probability. DuckDB's continuous quantile uses the
+same Type 7 interpolation as the default `stats::quantile()` method.
+
+### Raster-vector overlay
+
+Supply `y_table`, `id`, and `y_geom` to summarize raster values separately for
+each vector feature. Overlay mode uses `RT_ReadCells()` so every raster cell
+has a point geometry that DuckDB can spatially join to the vector table.
+
+The raster connection is separate from `con`, so first load the README county
+layer into it.
+
+```{r load-overlay-vectors}
+raster_sql_string <- function(value) {
+  as.character(DBI::dbQuoteString(raster_con, value))
+}
+
+DBI::dbExecute(
+  raster_con,
+  sprintf(
+    paste(
+      "CREATE TABLE nc_county AS",
+      "SELECT * FROM ST_Read(%s, layer := 'county')"
+    ),
+    raster_sql_string(hierarchy_path)
+  )
+)
+```
+
+The same summary templates now return one row per raster and county. The
+default tile band `databand_1` is automatically mapped to the cell band
+`band_1`; `cell_band` can be supplied explicitly for other schemas.
+
+```{r raster-vector-summary}
+county_mean <- duckdb_autoparallel(
+  con = raster_con,
+  strategy = "multirasters",
+  filenames = testfiles,
+  y_table = "nc_county",
+  id = "GEOID",
+  y_geom = "geom",
+  fun_dist = mean,
+  cell_band = "band_1"
+)
+
+county_quantile <- duckdb_autoparallel(
+  con = raster_con,
+  strategy = "multirasters",
+  filenames = testfiles,
+  y_table = "nc_county",
+  id = "GEOID",
+  fun_dist = quantile,
+  cell_band = "band_1",
+  probs = c(0.25, 0.5, 0.75)
+)
+
+county_mean
+county_quantile
+```
+
+Set `radius` to buffer point or line features before joining raster-cell
+centers. This overlay uses cell-center inclusion and is therefore not
+equivalent to coverage-weighted extraction for polygons crossing cell edges.
+Use an exact extraction method when fractional cell coverage is required.
+
+### Categorical raster proportions
+
+`fun_dist = table` produces a categorical frequency and proportion table. The
+SRTM raster is continuous, so first derive an integer categorical raster using
+the same elevation bands as the earlier example.
+
+```{r prepare-categorical-raster}
+srtm <- terra::rast(srtm_path)
+
+elevation_rules <- matrix(
+  c(
+    -Inf, 0, 1,
+    0, 250, 2,
+    250, 500, 3,
+    500, Inf, 4
+  ),
+  ncol = 3L,
+  byrow = TRUE
+)
+
+srtm_category <- terra::classify(
+  srtm,
+  elevation_rules,
+  include.lowest = TRUE,
+  right = FALSE
+)
+
+category_files <- file.path(
+  temp_dir,
+  sprintf("elevation_category%d.tif", seq_len(5L))
+)
+terra::writeRaster(
+  srtm_category,
+  category_files[[1L]],
+  datatype = "INT1U",
+  NAflag = 255,
+  overwrite = TRUE
+)
+copied <- file.copy(
+  category_files[[1L]],
+  category_files[-1L],
+  overwrite = TRUE
+)
+stopifnot(all(copied))
+```
+
+The `table` template expands valid cells and calculates proportions separately
+for each raster and vector feature. Supply the stored NoData value when the
+cell reader returns a numeric sentinel rather than `NULL` or `NaN`.
+
+```{r categorical-raster-query}
+category_proportion <- duckdb_autoparallel(
+  con = raster_con,
+  strategy = "multirasters",
+  filenames = category_files,
+  y_table = "nc_county",
+  id = "GEOID",
+  fun_dist = table,
+  cell_band = "band_1",
+  nodata = 255
+)
+
+category_labels <- data.frame(
+  category = 1:4,
+  elevation_class = c(
+    "below_0_m",
+    "0_to_249_m",
+    "250_to_499_m",
+    "500_m_or_above"
+  )
+)
+
+category_proportion <- merge(
+  category_proportion,
+  category_labels,
+  by = "category",
+  all.x = TRUE
+)
+category_proportion
+```
+
+For a whole-raster categorical table without `y_table`, set `value_type` to the
+stored band type. The tile-array path supports signed and unsigned 8-, 16-,
+32-, and 64-bit integers, as well as `Float` and `Double`. Overlay mode reads
+the typed `band_*` value directly from `RT_ReadCells()` instead.
+
+Band calculations can use functions supplied by the raster extension. The
+available band columns depend on the input files, so inspect one scan before
+writing a generic calculation:
+
+```{r inspect-raster}
+DBI::dbGetQuery(
+  raster_con,
+  sprintf(
+    "DESCRIBE SELECT * FROM RT_Read(%s)",
+    as.character(DBI::dbQuoteString(raster_con, testfiles[[1L]]))
+  )
+)
+```
+
+Raster files should have compatible band schemas for one `fun_dist` template.
+File I/O and GDAL behavior may constrain speedup even when later DuckDB
+operators run in parallel.
+
+## Inspecting and tuning a query
+
+The number of DuckDB execution threads is set when the connection is created.
+Start with a modest number and account for memory and storage bandwidth shared
+by those threads.
+
+Use `execute = FALSE` and prepend `EXPLAIN` to inspect a generated plan:
+
+```{r explain-query}
+sql <- duckdb_autoparallel(
+  con = con,
+  strategy = "hierarchy",
+  regions_table = "nc_county",
+  regions_id = "GEOID",
+  x_table = "nc_county",
+  y_table = "nc_tracts",
+  id = "GEOID",
+  y_id = "GEOID",
+  fun_dist = nrow,
+  execute = FALSE
+)
+
+DBI::dbGetQuery(con, paste("EXPLAIN", sql))
+```
+
+Benchmark the complete operation against a direct sequential or unpartitioned
+query. Partitioning is most useful when it reduces expensive spatial joins or
+limits raster data access; it can add work when the inputs are already small.
+
+## Choosing a strategy
+
+| Data organization | Strategy | Main decision |
+|:------------------|:---------|:--------------|
+| Large spatial tables without groups | `grid` | Choose grid size and padding |
+| Stable administrative or nested IDs | `hierarchy` | Choose ID level and padding |
+| Independent raster files | `multirasters` | Confirm compatible raster schemas |
+
+Regardless of strategy:
+
+1. Keep all interacting geometries in the same projected CRS.
+2. Choose the side that owns result rows as the unpadded side.
+3. Make padding cover the complete neighborhood required by the operation.
+4. Supply stable `id` and `x_id` columns required by the selected template.
+5. Check results for boundary duplicates and missing neighbors.
+6. Compare results with an unpartitioned query on a representative subset.
+7. Close the connection when processing is complete.

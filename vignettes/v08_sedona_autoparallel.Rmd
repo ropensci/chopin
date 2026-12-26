@@ -1,0 +1,382 @@
+---
+title: "Autoparallel spatial processing with Apache Sedona"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Autoparallel spatial processing with Apache Sedona}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(eval = FALSE)
+```
+
+## Objective
+
+In the usual `chopin` workflow, `par_pad_grid()` or `par_pad_hierarchy()`
+defines work units and `par_grid()` or `par_hierarchy()` distributes an R
+function over workers. Apache Sedona offers another approach for operations
+that can be expressed in spatial SQL: Sedona plans the spatial join and Apache
+Spark schedules its tasks across available cores or executors.
+
+This example counts the North Carolina counties within 10 kilometers of each
+sample point. It uses Sedona through R, without constructing padded grids or
+starting `future` or `mirai` workers. Here, *autoparallel* means that the query
+engine manages execution parallelism; it does not translate an arbitrary
+`fun_dist` function into SQL. A second example overlays tiled rasters with
+polygons to calculate valid-cell counts and mean values by zone.
+
+The examples are not evaluated during vignette builds because they require
+an optional Spark installation and Java runtime. They introduce no new
+exported `chopin` functions.
+
+## Connect to Spark with Sedona
+
+Install the optional R packages `sparklyr` and `apache.sedona` before running
+this example. The `sf`, `dplyr`, and `terra` packages are also used below. Follow the
+[Apache Sedona R setup guide](https://sedona.apache.org/latest/api/rdocs/articles/apache-sedona.html)
+for a compatible Spark, Scala, Java, and Sedona installation. Downloading
+Spark or resolving Sedona's JVM dependencies can require network access.
+
+Attach `apache.sedona` **before** opening the Spark connection so its
+`sparklyr` extension can register the spatial types and SQL functions. This
+example uses the Spark 3.5.9 installation managed by `sparklyr` and four
+worker threads. Resolve its home directory with `spark_home_dir()` rather
+than relying on `SPARK_HOME` or a system-wide Spark installation. On the
+development machine this resolves to
+`/Users/isong/spark/spark-3.5.9-bin-hadoop3`.
+
+Spark 3.5 requires Java 8, 11, or 17; see the
+[Spark runtime requirements](https://spark.apache.org/docs/3.5.7/).
+Select a compatible JDK before connecting. With Java 27, Spark exits with
+`UnsupportedOperationException: getSubject is not supported`, and R reports
+that the gateway did not respond. Changing the Spark path or increasing the
+gateway timeout does not resolve this startup failure.
+
+On macOS with Homebrew, install JDK 17 once using `brew install openjdk@17`
+in a terminal, then run this chunk before connecting. Resolving Homebrew's
+installation directly also works when the JDK has not been registered with
+`/usr/libexec/java_home`. On other systems, set `JAVA_HOME` to your installed
+JDK 17 directory instead of running this macOS-specific chunk.
+
+```{r configure-sedona-java}
+java_home <- file.path(
+  system2("brew", c("--prefix", "openjdk@17"), stdout = TRUE),
+  "libexec", "openjdk.jdk", "Contents", "Home"
+)
+if (!file.exists(file.path(java_home, "bin", "java"))) {
+  stop("Install JDK 17 first with: brew install openjdk@17")
+}
+Sys.setenv(JAVA_HOME = java_home)
+system2(file.path(java_home, "bin", "java"), "-version")
+```
+
+```{r connect-sedona}
+library(sparklyr)
+library(apache.sedona)
+
+# Inspect installations managed by sparklyr:
+sparklyr::spark_installed_versions()
+
+# Run once only if this version is not already installed:
+# sparklyr::spark_install(version = "3.5.9")
+spark_home <- sparklyr::spark_home_dir(version = "3.5.9")
+if (is.null(spark_home) || !dir.exists(spark_home)) {
+  stop("Install Spark 3.5.9 with sparklyr::spark_install(version = '3.5.9').")
+}
+
+config <- sparklyr::spark_config()
+config$spark.sql.shuffle.partitions <- 4L
+
+sc <- sparklyr::spark_connect(
+  master = "local[4]",
+  spark_home = spark_home,
+  config = config
+)
+```
+
+`local[4]` bounds local task concurrency to four threads. The shuffle setting
+controls the initial number of partitions for SQL shuffles; it does not
+promise four tasks for every operator. For a cluster, use the master and
+resource settings appropriate to that deployment instead.
+
+## Prepare projected example data
+
+Use the North Carolina polygons distributed with `sf` and sample 10,000
+points, following the README's seed and projected coordinate system.
+EPSG:5070 uses meters, so the distance threshold below is `10000`.
+
+```{r prepare-sedona-data}
+nc_path <- system.file("shape/nc.shp", package = "sf")
+nc_counties <- sf::st_transform(sf::read_sf(nc_path), 5070)
+
+set.seed(2024, kind = "L'Ecuyer-CMRG")
+nc_points <- sf::st_as_sf(sf::st_sample(nc_counties, size = 1e4))
+nc_points$pid <- sprintf("PID-%05d", seq_len(nrow(nc_points)))
+
+point_data <- data.frame(
+  pid = nc_points$pid,
+  wkt = sf::st_as_text(sf::st_geometry(nc_points), digits = 16)
+)
+county_data <- data.frame(
+  county_id = as.character(nc_counties$FIPS),
+  wkt = sf::st_as_text(sf::st_geometry(nc_counties), digits = 16)
+)
+stopifnot(!anyDuplicated(county_data$county_id))
+```
+
+Upload plain identifier and WKT columns, then construct Sedona geometries in
+Spark SQL. Using 16 digits avoids rounding projected coordinates to whole
+meters, which can change matches near the distance threshold. WKT does not
+preserve the CRS: both inputs have already been
+transformed to EPSG:5070 in R, and subsequent SQL uses those projected
+coordinates directly. Setting an SRID alone would not transform coordinates.
+
+```{r upload-sedona-data}
+points_wkt <- dplyr::copy_to(
+  sc, point_data, "points_wkt", overwrite = TRUE
+)
+counties_wkt <- dplyr::copy_to(
+  sc, county_data, "counties_wkt", overwrite = TRUE
+)
+
+points <- sparklyr::sdf_sql(sc, "
+  SELECT pid, ST_GeomFromWKT(wkt) AS geom
+  FROM points_wkt
+")
+counties <- sparklyr::sdf_sql(sc, "
+  SELECT county_id, ST_GeomFromWKT(wkt) AS geom
+  FROM counties_wkt
+")
+sparklyr::sdf_register(points, "nc_points")
+sparklyr::sdf_register(counties, "nc_counties")
+```
+
+Uploading R objects is convenient for this small example. For larger inputs,
+read data from storage accessible to Spark executors, rather than copying the
+whole dataset through the R driver.
+
+## Run an automatically planned distance join
+
+`ST_DWithin()` finds county geometries whose minimum planar distance from a
+point is at most 10 kilometers. An interior point has distance zero from its
+containing county. Expressing the distance predicate directly lets Sedona
+recognize a spatial join and choose an execution strategy, including a
+broadcast spatial index when one side is small enough.
+
+```{r sedona-distance-query}
+count_sql <- "
+  SELECT p.pid, COUNT(DISTINCT c.county_id) AS n_counties
+  FROM nc_points AS p
+  INNER JOIN nc_counties AS c
+    ON ST_DWithin(p.geom, c.geom, 10000.0)
+  GROUP BY p.pid
+"
+
+counts <- sparklyr::sdf_sql(sc, count_sql)
+```
+
+The query is lazy. Inspect its plan before collecting the result:
+
+```{r explain-sedona-query}
+plan <- dplyr::collect(
+  sparklyr::sdf_sql(sc, paste("EXPLAIN FORMATTED", count_sql))
+)
+cat(plan[[1L]], sep = "\n")
+```
+
+Look for a Sedona distance-join or broadcast-index-join operator. The precise
+plan depends on the installed versions, statistics, and configuration; see
+[Sedona query optimization](https://sedona.apache.org/latest/api/sql/Optimizer/).
+Spark schedules the resulting tasks. A small county layer may be broadcast,
+so a manually padded grid is unnecessary for this query.
+
+```{r collect-sedona-counts}
+sedona_counts <- dplyr::collect(counts)
+head(sedona_counts)
+```
+
+Only the aggregated table is collected into R. `COUNT(DISTINCT ...)` counts
+county identifiers rather than join rows. This inner join is appropriate
+because every sampled point lies in a county and therefore has a match. For
+arbitrary points, retain unmatched identifiers separately and fill their
+counts with zero if that is the desired result.
+
+## Check against a sequential spatial calculation
+
+Check all identifiers and counts against `sf` using the same projected
+coordinates and minimum-distance predicate. This also detects missing points
+or duplicated output rows.
+
+```{r check-sedona-counts}
+reference_counts <- lengths(sf::st_is_within_distance(
+  nc_points, nc_counties, dist = 1e4
+))
+
+stopifnot(
+  nrow(sedona_counts) == nrow(nc_points),
+  !anyDuplicated(sedona_counts$pid),
+  setequal(sedona_counts$pid, nc_points$pid)
+)
+result_order <- match(nc_points$pid, sedona_counts$pid)
+stopifnot(all(
+  as.numeric(sedona_counts$n_counties[result_order]) == reference_counts
+))
+```
+
+This dataset demonstrates correctness rather than expected speedup. Spark
+startup, serialization, and scheduling can cost more than the computation on
+small inputs. Benchmark complete runs, including upload and collection, as
+well as query execution when deciding whether this approach suits a workload.
+For cluster workloads, account for data skew and executor memory when tuning
+partition counts. Avoid wrapping this query in `future` or `mirai` workers,
+which would start competing Spark jobs instead of helping Spark schedule it.
+
+## Raster-vector overlay
+
+Use the North Carolina SRTM elevation raster from chopin's README to
+calculate mean elevation and valid-cell counts by county. Reuse the
+`nc_counties` polygons prepared above in EPSG:5070. This demonstrates the
+same raster-summary task as `chopin::extract_at()`, using Sedona SQL and
+cell-center inclusion instead of coverage-weighted extraction.
+
+Download the README raster, which has approximately 392-meter cells, and
+write four non-overlapping GeoTIFF tiles. Tiling makes the raster available
+as multiple Spark rows without changing its resolution or cell values.
+
+```{r prepare-sedona-raster}
+srtm_path <- file.path(tempdir(check = TRUE), "nc_srtm15_otm.tif")
+srtm_url <- paste0(
+  "https://raw.githubusercontent.com/",
+  "ropensci/chopin/refs/heads/main/",
+  "tests/testdata/nc_srtm15_otm.tif"
+)
+download.file(srtm_url, srtm_path, mode = "wb")
+
+overlay_raster <- terra::rast(srtm_path)
+names(overlay_raster) <- "elevation"
+overlay_zones <- nc_counties
+overlay_zones$zone_id <- as.character(overlay_zones$FIPS)
+
+overlay_extent <- sf::st_as_sfc(sf::st_bbox(terra::vect(
+  terra::ext(overlay_raster), crs = terra::crs(overlay_raster)
+)))
+tile_grid <- sf::st_make_grid(overlay_extent, n = c(2, 2))
+tile_dir <- tempfile("sedona-srtm-tiles-")
+dir.create(tile_dir)
+
+for (i in seq_along(tile_grid)) {
+  tile <- terra::crop(overlay_raster, terra::vect(tile_grid[i]), snap = "near")
+  terra::writeRaster(
+    tile, file.path(tile_dir, sprintf("nc_srtm_%d.tif", i)),
+    datatype = "FLT4S", NAflag = -9999, overwrite = TRUE
+  )
+}
+```
+
+`crop()` snaps each shared tile boundary to the same raster-cell edge, so
+adjacent tiles contain distinct cells. The source and tile GeoTIFFs retain
+EPSG:5070; no CRS assignment or resampling is needed.
+
+Spark's `binaryFile` reader produces one row per file. `RS_FromGeoTiff()`
+decodes the binary content into a Sedona raster. Each raster tile becomes a
+unit of work in Spark; repartitioning here allows the four tile files to be
+processed across four partitions. For cluster execution, replace `tile_dir`
+with storage accessible to every executor, such as an HDFS or object-store
+path. An R driver's temporary directory works only for this local example.
+
+```{r load-sedona-raster}
+raster_files <- sparklyr::spark_read_source(
+  sc, name = "overlay_files", path = tile_dir,
+  source = "binaryFile", repartition = 4L, memory = FALSE,
+  options = list(pathGlobFilter = "*.tif")
+)
+raster_tiles <- sparklyr::sdf_sql(sc, "
+  SELECT path AS tile_id, RS_FromGeoTiff(content) AS rast
+  FROM overlay_files
+")
+sparklyr::sdf_register(raster_tiles, "overlay_tiles")
+
+zone_wkt <- dplyr::copy_to(
+  sc,
+  data.frame(
+    zone_id = overlay_zones$zone_id,
+    wkt = sf::st_as_text(sf::st_geometry(overlay_zones), digits = 16)
+  ),
+  "overlay_zone_wkt", overwrite = TRUE
+)
+zones <- sparklyr::sdf_sql(sc, "
+  SELECT zone_id, ST_SetSRID(ST_GeomFromWKT(wkt), 5070) AS geom
+  FROM overlay_zone_wkt
+")
+sparklyr::sdf_register(zones, "overlay_zones")
+```
+
+`RS_Intersects()` filters tile-zone pairs. For each pair,
+[`RS_ZonalStats()`](https://sedona.apache.org/latest/api/sql/Raster-Band-Accessors/RS_ZonalStats/)
+calculates the sum and valid-cell count for band 1. The arguments
+`false, true` select cells by their centers and exclude NoData values.
+The GeoTIFF stores EPSG:5070 and the polygon SRID is set to the same CRS.
+
+```{r sedona-raster-overlay}
+overlay_sql <- "
+  WITH tile_stats AS (
+    SELECT z.zone_id,
+      RS_ZonalStats(r.rast, z.geom, 1, 'sum', false, true) AS value_sum,
+      RS_ZonalStats(r.rast, z.geom, 1, 'count', false, true) AS n_cells
+    FROM overlay_tiles AS r
+    INNER JOIN overlay_zones AS z ON RS_Intersects(r.rast, z.geom)
+  )
+  SELECT zone_id, SUM(n_cells) AS n_cells,
+    SUM(value_sum) / SUM(n_cells) AS mean_elevation
+  FROM tile_stats
+  WHERE n_cells > 0
+  GROUP BY zone_id
+"
+overlay_result <- dplyr::collect(sparklyr::sdf_sql(sc, overlay_sql))
+overlay_result
+```
+
+Combine tile sums and counts before dividing. Averaging tile means directly
+would give incorrect weights when tiles contain different numbers of valid
+cells. The tiles must not overlap, otherwise duplicated cells would be
+counted repeatedly. Zones with no valid cells are omitted by this query.
+
+Check against `terra` on the original untiled SRTM raster using cell-center
+inclusion. County boundaries cross raster cells, so these results are not
+expected to equal the coverage-weighted means from `chopin::extract_at()`.
+Use an exact extraction method when fractional cell coverage is required.
+
+```{r check-sedona-overlay}
+reference_mean <- terra::extract(
+  overlay_raster, terra::vect(overlay_zones), fun = mean, na.rm = TRUE, small = FALSE
+)$elevation
+reference_count <- terra::extract(
+  !is.na(overlay_raster), terra::vect(overlay_zones), fun = sum, na.rm = TRUE, small = FALSE
+)[[2L]]
+
+stopifnot(
+  nrow(overlay_result) == nrow(overlay_zones),
+  !anyDuplicated(overlay_result$zone_id),
+  setequal(overlay_result$zone_id, overlay_zones$zone_id)
+)
+zone_order <- match(overlay_zones$zone_id, overlay_result$zone_id)
+stopifnot(
+  all(overlay_result$n_cells[zone_order] == reference_count),
+  isTRUE(all.equal(
+    overlay_result$mean_elevation[zone_order], reference_mean,
+    check.attributes = FALSE, tolerance = 1e-10
+  ))
+)
+unlink(tile_dir, recursive = TRUE)
+```
+
+## Disconnect
+
+Disconnect when finished, including after an interrupted example. In a
+function or script wrapper, use `on.exit(sparklyr::spark_disconnect(sc),
+add = TRUE)` immediately after a successful connection to ensure cleanup.
+
+```{r disconnect-sedona}
+sparklyr::spark_disconnect(sc)
+```
