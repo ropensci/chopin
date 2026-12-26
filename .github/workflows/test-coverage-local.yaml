@@ -9,6 +9,8 @@ on:
 jobs:
   test-coverage:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
 
@@ -71,6 +73,7 @@ jobs:
           badgen -j coverage -s $COV% -c $COLOR > badges/coverage.svg
 
       - name: Checkout artifacts branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/checkout@v7
         with:
           ref: artifacts
@@ -86,4 +89,4 @@ jobs:
           git add actions/workflows/test-coverage-local.yaml/coverage.svg
           git commit -m "Update coverage badge [skip ci]" || echo "No changes to commit"
           git push origin artifacts
-        if: success()
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
