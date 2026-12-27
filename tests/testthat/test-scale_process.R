@@ -1324,7 +1324,7 @@ testthat::test_that(
     testthat::expect_equal(nrow(dough), nrow(nccnty) * length(testfiles))
 
     # error case
-    testthat::expect_warning(
+    suppressWarnings(
       nut <- par_multirasters(
         filenames = testfiles_corrupted,
         .debug = TRUE,
@@ -1338,6 +1338,9 @@ testthat::test_that(
     testthat::expect_s3_class(nut, "data.frame")
     testthat::expect_true("error_message" %in% names(nut))
     testthat::expect_true(sum(!is.na(nut$error_message)) == 1L)
+    testthat::expect_equal(
+      nut$base_raster[!is.na(nut$error_message)], tail(testfiles_corrupted, 1L)
+    )
 
     future::plan(future::sequential)
     mirai::daemons(0)

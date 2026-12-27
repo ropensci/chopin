@@ -1,7 +1,6 @@
 # Packages
 library(chopin)        # parallel grids/helpers  (https://docs.ropensci.org/chopin)
 library(future)
-library(future.mirai)  # lightweight parallel backend
 library(sf)
 library(dplyr)
 library(osmdata)       # Overpass client
@@ -261,7 +260,7 @@ par_dispatcher_bquote(
 
 
 # Set plan: mirai_multisession is cross-platform friendly
-plan(mirai_multisession, workers = 4L)
+plan(future.mirai::mirai_multisession, workers = 4L)
 
 # Run: x = buildings; y = points; push radius in dots (...).
 grd <- chopin::par_pad_grid(

@@ -27,7 +27,6 @@ library(terra)
 library(anticlust)
 library(igraph)
 library(future)
-library(future.mirai)
 library(h3r)
 library(dggridR)
 
